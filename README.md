@@ -1,6 +1,6 @@
 # sae3-2
 
-* * ** Projet SAE3-2 Robot auto-équilibré ** * *
+-- **Projet SAE3-2 Robot auto-équilibré** --
 
 Cette SAE porte sur un robot Trumbller auto-équilibré. Le système repose sur un microcontrôleur (ATmega328P),
 Un capteur MPU6050 et une boucle de régulation à 5 ms.  
