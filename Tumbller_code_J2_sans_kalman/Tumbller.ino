@@ -1,8 +1,9 @@
-// Tumbller : equilibrage autonome + redressement par balancier avec S2
+// Tumbller : equilibrage autonome et redressement par balancier avec S2
 #include <Arduino.h>
 #include <Wire.h>
 #include <avr/interrupt.h>
 
+// Broches moteurs, encodeur, bouton S2 et adresse I2C du MPU6050
 #define AIN1 7
 #define PWMA_LEFT 5
 #define BIN1 12
@@ -12,18 +13,19 @@
 #define S2_BUTTON_PIN 10
 #define MPU_ADDR 0x68
 
+// Etats de fonctionnement du robot
 enum MOTION_MODE {
-  STANDBY,      
-  STOP,         
-  START,         
-  RECOVER_WAIT, 
-  RECOVER     
+  STANDBY,      // Equilibre actif
+  STOP,         // Moteurs arretes
+  START,        // Demarrage
+  RECOVER_WAIT, // Attente avant le balancier
+  RECOVER       // Balancier de redressement
 };
 
 volatile MOTION_MODE motion_mode = STOP;
 volatile bool startupLock = true;
 
-// PARAMETRES DE REDRESSEMENT
+// Parametres de redressement par balancier
 unsigned long recoveryStartTime = 0;
 unsigned long recoveryPhaseTime = 0;
 const unsigned long recoveryWaitMs = 1500;
@@ -31,25 +33,22 @@ const unsigned long recoveryPhaseMs = 300;
 const int recoverySpeed = 25;
 int recoveryDirection = 1;
 
-
-// MPU6050
-void mpuWrite(uint8_t reg, uint8_t value) 
-{
+// Ecriture d'un registre du MPU6050 en I2C
+void mpuWrite(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(reg);
   Wire.write(value);
   Wire.endTransmission();
 }
 
-// Initialisation du MPU6050
-void mpuInit() 
-{
+// Initialisation du MPU6050 (+/- 250 deg/s et +/- 2 g)
+void mpuInit() {
   mpuWrite(0x6B, 0x01);
   mpuWrite(0x1B, 0x00);
   mpuWrite(0x1C, 0x00);
 }
 
-// Lecture des donnees brutes du MPU6050
+// Lecture des mesures brutes du MPU6050
 bool mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
              int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire.beginTransmission(MPU_ADDR);
@@ -58,12 +57,14 @@ bool mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
     return false;
   if (Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)14) != 14)
     return false;
+
   int16_t v[7];
   for (uint8_t i = 0; i < 7; ++i) {
     uint8_t hi = Wire.read();
     uint8_t lo = Wire.read();
     v[i] = (int16_t)((uint16_t)hi << 8 | lo);
   }
+
   ax = v[0];
   ay = v[1];
   az = v[2];
@@ -73,8 +74,7 @@ bool mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
   return true;
 }
 
-
-// FILTRE COMPLEMENTAIRE
+// Filtre complementaire (dt = 5 ms, alpha = 0.98)
 class ComplementaryFilter {
 public:
   float gyroX = 0.0f;
@@ -95,16 +95,14 @@ public:
 ComplementaryFilter compFilter;
 int16_t ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
 
-
-// ENCODEURS
+// Encodeurs et calcul de vitesse
 volatile unsigned long encL = 0;
 volatile unsigned long encR = 0;
 int encSpeedL = 0;
 int encSpeedR = 0;
 int speedPeriod = 0;
 
-
-// REGLAGES DES REGULATEURS
+// Gains et variables des regulateurs
 double kp_balance = 55;
 double kd_balance = 0.75;
 double kp_speed = 10;
@@ -125,8 +123,7 @@ float balanceAngle = 0;
 const int8_t angleMin = -22;
 const int8_t angleMax = 22;
 
-
-// ARRET DES MOTEURS
+// Coupure des moteurs
 void carStop() {
   digitalWrite(AIN1, HIGH);
   digitalWrite(BIN1, LOW);
@@ -135,26 +132,23 @@ void carStop() {
   analogWrite(PWMB_RIGHT, 0);
 }
 
-
-// EQUILIBRAGE ET COMMANDE DES MOTEURS
-
+// Boucle d'asservissement executee toutes les 5 ms
 void balanceCar() {
   sei();
   encSpeedL += pwmL < 0 ? -(long)encL : (long)encL;
   encSpeedR += pwmR < 0 ? -(long)encR : (long)encR;
   encL = 0;
   encR = 0;
+
   if (!mpuRead(ax, ay, az, gx, gy, gz)) {
     carStop();
     return;
   }
+
   compFilter.update(ay, az, gx, gz);
   balanceAngle = compFilter.angle;
 
-
-  // DETECTION DE LA POSITION DE DEPART
-  // Au demarrage, le robot est en position couchee. Les moteurs restent arretes.
-  // Si le robot est redresse manuellement et reste dans une plage de +/- 8 degres pendant 100 cycles, l'equilibrage normal est automatiquement active.
+  // Passage en STANDBY si le robot reste entre -8 et +8 deg pendant 100 cycles (500 ms)
   static uint8_t uprightTicks = 0;
   if (motion_mode == STOP && startupLock) {
     if (balanceAngle >= -8 && balanceAngle <= 8) {
@@ -183,16 +177,12 @@ void balanceCar() {
     }
   }
 
-  
-  // ATTENTE APRES APPUI SUR S2
   if (motion_mode == RECOVER_WAIT) {
     carStop();
     return;
   }
 
-  
-  // DETECTION DU RETOUR A LA VERTICALE
-  // APRES UNE TENTATIVE DE REDRESSEMENT
+  // Detection du retour a la verticale apres redressement
   if (motion_mode == RECOVER ||
       (motion_mode == STOP && !startupLock)) {
     if (balanceAngle >= -8 && balanceAngle <= 8) {
@@ -218,14 +208,12 @@ void balanceCar() {
     uprightTicks = 0;
   }
 
-
-  // REGULATEUR D'EQUILIBRAGE PD
+  // Correcteur PD d'equilibre
   double balanceOutput =
       kp_balance * (balanceAngle - angle_zero)
     + kd_balance * (compFilter.gyroX - angular_velocity_zero);
 
-
-  // REGULATEUR DE VITESSE PI ET ROTATION
+  // Correcteur PI de vitesse et rotation (toutes les 8 boucles = 40 ms)
   if (++speedPeriod >= 8) {
     speedPeriod = 0;
     double carSpeed = (encSpeedL + encSpeedR) * 0.5;
@@ -243,19 +231,11 @@ void balanceCar() {
     turnOutput = targetTurn + kd_turn * compFilter.gyroZ;
   }
 
+  // Calcul et bornage des commandes PWM
+  pwmL = constrain(balanceOutput - speedOutput - turnOutput, -255, 255);
+  pwmR = constrain(balanceOutput - speedOutput + turnOutput, -255, 255);
 
-  // CALCUL DES COMMANDES PWM
-  pwmL = constrain(
-    balanceOutput - speedOutput - turnOutput,
-    -255, 255
-  );
-  pwmR = constrain(
-    balanceOutput - speedOutput + turnOutput,
-    -255, 255
-  );
-
-
-  // SECURITE EN CAS DE CHUTE
+  // Securite en cas de chute hors phases de relevage
   if (motion_mode != START &&
       motion_mode != STOP &&
       motion_mode != RECOVER_WAIT &&
@@ -265,8 +245,6 @@ void balanceCar() {
     carStop();
   }
 
-
-  // MODE STOP
   if (motion_mode == STOP) {
     speedIntegral = 0;
     targetSpeed = 0;
@@ -276,29 +254,19 @@ void balanceCar() {
     return;
   }
 
-
-  // COMMANDE DES MOTEURS
+  // Application du sens et de la PWM aux moteurs
   digitalWrite(AIN1, pwmL < 0);
-  analogWrite(
-    PWMA_LEFT,
-    (int)(pwmL < 0 ? -pwmL : pwmL)
-  );
+  analogWrite(PWMA_LEFT, (int)(pwmL < 0 ? -pwmL : pwmL));
   digitalWrite(BIN1, pwmR < 0);
-  analogWrite(
-    PWMB_RIGHT,
-    (int)(pwmR < 0 ? -pwmR : pwmR)
-  );
+  analogWrite(PWMB_RIGHT, (int)(pwmR < 0 ? -pwmR : pwmR));
 }
 
-
-// ENCODEUR GAUCHE
+// Interruption encodeur gauche
 void encoderLeft() {
   ++encL;
 }
 
-
-// TIMER 2 : INTERRUPTION TOUTES LES 1 MS
-
+// Timer 2 : debordement toutes les 1 ms, appel de balanceCar() toutes les 5 ms
 volatile uint8_t timerTicks = 0;
 void setupBalanceTimer() {
   TCCR2A = 0;
@@ -306,6 +274,7 @@ void setupBalanceTimer() {
   TCNT2 = 6;
   TIMSK2 |= _BV(TOIE2);
 }
+
 ISR(TIMER2_OVF_vect) {
   TCNT2 = 6;
   if (++timerTicks >= 5) {
@@ -314,8 +283,7 @@ ISR(TIMER2_OVF_vect) {
   }
 }
 
-
-// ENCODEUR DROIT
+// Interruption encodeur droit (PD4)
 ISR(PCINT2_vect) {
   static uint8_t previous = 0;
   uint8_t current = PIND & _BV(PD4);
@@ -325,8 +293,6 @@ ISR(PCINT2_vect) {
   }
 }
 
-
-// INITIALISATION
 void setup() {
   pinMode(AIN1, OUTPUT);
   pinMode(BIN1, OUTPUT);
@@ -335,52 +301,35 @@ void setup() {
   pinMode(STBY_PIN, OUTPUT);
   pinMode(S2_BUTTON_PIN, INPUT_PULLUP);
 
-
-  // DEMARRAGE EN MODE COUCHE
   motion_mode = STOP;
   startupLock = true;
   carStop();
 
-
-  // INITIALISATION DU MPU6050
   Wire.begin();
   mpuInit();
 
-
-  // INITIALISATION DES ENCODEURS
-  attachInterrupt(
-    digitalPinToInterrupt(ENCODER_LEFT_A_PIN),
-    encoderLeft,
-    CHANGE
-  );
+  attachInterrupt(digitalPinToInterrupt(ENCODER_LEFT_A_PIN), encoderLeft, CHANGE);
   PCICR |= _BV(PCIE2);
   PCMSK2 |= _BV(PCINT20);
 
-
-  // DEMARRAGE DU TIMER
   setupBalanceTimer();
 }
 
-
-// BOUCLE PRINCIPALE
 void loop() {
-
-
-  // DETECTION DU BOUTON S2 AVEC ANTI-REBOND
+  // Anti-rebond du bouton S2 (30 ms)
   static bool lastReading = HIGH;
   static bool stableState = HIGH;
   static unsigned long debounceTime = 0;
   bool reading = digitalRead(S2_BUTTON_PIN);
+
   if (reading != lastReading) {
     lastReading = reading;
     debounceTime = millis();
   }
-  if (millis() - debounceTime >= 30 &&
-      reading != stableState) {
+
+  if (millis() - debounceTime >= 30 && reading != stableState) {
     stableState = reading;
 
-
-    // APPUI SUR S2 LORSQUE LE ROBOT EST EN STOP
     if (stableState == LOW && motion_mode == STOP) {
       startupLock = false;
       recoveryStartTime = millis();
@@ -398,9 +347,7 @@ void loop() {
     }
   }
 
-
-  // FIN DE L'ATTENTE DE 1,5 SECONDE
-  // DEMARRAGE DU PREMIER BALANCEMENT
+  // Fin de l'attente de 1500 ms : lancement du balancier
   if (motion_mode == RECOVER_WAIT &&
       millis() - recoveryStartTime >= recoveryWaitMs) {
     recoveryStartTime = millis();
@@ -411,12 +358,8 @@ void loop() {
     motion_mode = RECOVER;
   }
 
-
-  // BALANCIER AUTOMATIQUE SANS LIMITE DE TENTATIVES
+  // Inversion du sens toutes les 300 ms en mode RECOVER
   if (motion_mode == RECOVER) {
-
-
-    // INVERSION DU SENS TOUTES LES 300 MS
     if (millis() - recoveryPhaseTime >= recoveryPhaseMs) {
       recoveryPhaseTime = millis();
       recoveryDirection = -recoveryDirection;
