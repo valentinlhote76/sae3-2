@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <avr/interrupt.h>
+#include <math.h>
 
 #define AIN1 7
 #define PWMA_LEFT 5
@@ -13,11 +14,11 @@
 #define MPU_ADDR 0x68
 
 enum MOTION_MODE {
-  STANDBY,      
-  STOP,         
-  START,         
-  RECOVER_WAIT, 
-  RECOVER     
+  STANDBY,
+  STOP,
+  START,
+  RECOVER_WAIT,
+  RECOVER
 };
 
 volatile MOTION_MODE motion_mode = STOP;
@@ -31,25 +32,20 @@ const unsigned long recoveryPhaseMs = 300;
 const int recoverySpeed = 25;
 int recoveryDirection = 1;
 
-
 // MPU6050
-void mpuWrite(uint8_t reg, uint8_t value) 
-{
+void mpuWrite(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(reg);
   Wire.write(value);
   Wire.endTransmission();
 }
 
-// Initialisation du MPU6050
-void mpuInit() 
-{
+void mpuInit() {
   mpuWrite(0x6B, 0x01);
-  mpuWrite(0x1B, 0x00);
-  mpuWrite(0x1C, 0x00);
+  mpuWrite(0x1B, 0x00); // Gyroscope : +/- 250 degres/s
+  mpuWrite(0x1C, 0x00); // Accelerometre : +/- 2 g
 }
 
-// Lecture des donnees brutes du MPU6050
 bool mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
              int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire.beginTransmission(MPU_ADDR);
@@ -73,52 +69,47 @@ bool mpuRead(int16_t &ax, int16_t &ay, int16_t &az,
   return true;
 }
 
-
-// FILTRE DE KALMAN
-class KalmanFilter {
+// FILTRE COMPLEMENTAIRE
+class ComplementaryFilter {
 public:
-  float Gyro_x, Gyro_z, angle = 0;
-  void update(int16_t ax, int16_t ay, int16_t az,
-              int16_t gx, int16_t gz);
+  float Gyro_x = 0;
+  float Gyro_z = 0;
+  float angle = 0;
+
+  void update(int16_t ay, int16_t az, int16_t gx, int16_t gz) {
+    const float dt = 0.005f; // Appel suppose toutes les 5 ms
+    const float alpha = 0.98f;
+    const float gyroOffsetX = 128.1f; // Biais brut repris du code initial
+    const float radToDeg = 57.29578f;
+
+    float measured = atan2((float)ay, (float)az) * radToDeg;
+    Gyro_x = (gx - gyroOffsetX) / 131.0f;
+    Gyro_z = -gz / 131.0f;
+
+    // La premiere mesure evite de demarrer avec un angle artificiellement nul.
+    if (!initialized) {
+      angle = measured;
+      initialized = true;
+      return;
+    }
+
+    float predicted = angle + Gyro_x * dt;
+    // Difference angulaire ramenee dans [-180, 180] pour gerer le passage
+    // entre +180 et -180 degres lorsque le robot est couche.
+    float error = measured - predicted;
+    while (error > 180.0f) error -= 360.0f;
+    while (error < -180.0f) error += 360.0f;
+    angle = predicted + (1.0f - alpha) * error;
+    while (angle > 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+  }
+
 private:
-  float q_bias = 0;
-  float P[2][2] = {
-    {1, 0},
-    {0, 1}
-  };
+  bool initialized = false;
 };
 
-
-// Mise a jour du filtre de Kalman
-void KalmanFilter::update(int16_t ax, int16_t ay, int16_t az,
-                          int16_t gx, int16_t gz) {
-  const float dt = 0.005f;
-  const float QA = 0.001f;
-  const float QG = 0.005f;
-  const float RA = 0.5f;
-  float measured = atan2((float)ay, (float)az) * 57.3f;
-  Gyro_x = (gx - 128.1f) / 131.0f;
-  float rate = Gyro_x - q_bias;
-  angle += rate * dt;
-  float error = measured - angle;
-  float p00 = P[0][0] + (QA - P[0][1] - P[1][0]) * dt;
-  float p01 = P[0][1] - P[1][1] * dt;
-  float p10 = P[1][0] - P[1][1] * dt;
-  float p11 = P[1][1] + QG * dt;
-  float k0 = p00 / (RA + p00);
-  float k1 = p10 / (RA + p00);
-  P[0][0] = p00 - k0 * p00;
-  P[0][1] = p01 - k0 * p01;
-  P[1][0] = p10 - k1 * p00;
-  P[1][1] = p11 - k1 * p01;
-  angle += k0 * error;
-  q_bias += k1 * error;
-  Gyro_z = -gz / 131.0f;
-}
-
-KalmanFilter kalman;
+ComplementaryFilter complementaryFilter;
 int16_t ax, ay, az, gx, gy, gz;
-
 
 // ENCODEURS
 volatile unsigned long encL = 0;
@@ -126,7 +117,6 @@ volatile unsigned long encR = 0;
 int encSpeedL = 0;
 int encSpeedR = 0;
 int speedPeriod = 0;
-
 
 // REGLAGES DES REGULATEURS
 double kp_balance = 55;
@@ -149,7 +139,6 @@ float balanceAngle = 0;
 const int8_t angleMin = -22;
 const int8_t angleMax = 22;
 
-
 // ARRET DES MOTEURS
 void carStop() {
   digitalWrite(AIN1, HIGH);
@@ -159,9 +148,7 @@ void carStop() {
   analogWrite(PWMB_RIGHT, 0);
 }
 
-
 // EQUILIBRAGE ET COMMANDE DES MOTEURS
-
 void balanceCar() {
   sei();
   encSpeedL += pwmL < 0 ? -(long)encL : (long)encL;
@@ -172,13 +159,10 @@ void balanceCar() {
     carStop();
     return;
   }
-  kalman.update(ax, ay, az, gx, gz);
-  balanceAngle = kalman.angle;
-
+  complementaryFilter.update(ay, az, gx, gz);
+  balanceAngle = complementaryFilter.angle;
 
   // DETECTION DE LA POSITION DE DEPART
-  // Au demarrage, le robot est en position couchee. Les moteurs restent arretes.
-  // Si le robot est redresse manuellement et reste dans une plage de +/- 8 degres pendant 100 cycles, l'equilibrage normal est automatiquement active.
   static uint8_t uprightTicks = 0;
   if (motion_mode == STOP && startupLock) {
     if (balanceAngle >= -8 && balanceAngle <= 8) {
@@ -207,16 +191,13 @@ void balanceCar() {
     }
   }
 
-  
   // ATTENTE APRES APPUI SUR S2
   if (motion_mode == RECOVER_WAIT) {
     carStop();
     return;
   }
 
-  
   // DETECTION DU RETOUR A LA VERTICALE
-  // APRES UNE TENTATIVE DE REDRESSEMENT
   if (motion_mode == RECOVER ||
       (motion_mode == STOP && !startupLock)) {
     if (balanceAngle >= -8 && balanceAngle <= 8) {
@@ -242,12 +223,10 @@ void balanceCar() {
     uprightTicks = 0;
   }
 
-
   // REGULATEUR D'EQUILIBRAGE PD
   double balanceOutput =
       kp_balance * (balanceAngle - angle_zero)
-    + kd_balance * (kalman.Gyro_x - angular_velocity_zero);
-
+    + kd_balance * (complementaryFilter.Gyro_x - angular_velocity_zero);
 
   // REGULATEUR DE VITESSE PI ET ROTATION
   if (++speedPeriod >= 8) {
@@ -264,20 +243,12 @@ void balanceCar() {
     speedOutput =
       -kp_speed * speedFilter
       -ki_speed * speedIntegral;
-    turnOutput = targetTurn + kd_turn * kalman.Gyro_z;
+    turnOutput = targetTurn + kd_turn * complementaryFilter.Gyro_z;
   }
 
-
   // CALCUL DES COMMANDES PWM
-  pwmL = constrain(
-    balanceOutput - speedOutput - turnOutput,
-    -255, 255
-  );
-  pwmR = constrain(
-    balanceOutput - speedOutput + turnOutput,
-    -255, 255
-  );
-
+  pwmL = constrain(balanceOutput - speedOutput - turnOutput, -255, 255);
+  pwmR = constrain(balanceOutput - speedOutput + turnOutput, -255, 255);
 
   // SECURITE EN CAS DE CHUTE
   if (motion_mode != START &&
@@ -289,7 +260,6 @@ void balanceCar() {
     carStop();
   }
 
-
   // MODE STOP
   if (motion_mode == STOP) {
     speedIntegral = 0;
@@ -300,29 +270,19 @@ void balanceCar() {
     return;
   }
 
-
   // COMMANDE DES MOTEURS
   digitalWrite(AIN1, pwmL < 0);
-  analogWrite(
-    PWMA_LEFT,
-    (int)(pwmL < 0 ? -pwmL : pwmL)
-  );
+  analogWrite(PWMA_LEFT, (int)(pwmL < 0 ? -pwmL : pwmL));
   digitalWrite(BIN1, pwmR < 0);
-  analogWrite(
-    PWMB_RIGHT,
-    (int)(pwmR < 0 ? -pwmR : pwmR)
-  );
+  analogWrite(PWMB_RIGHT, (int)(pwmR < 0 ? -pwmR : pwmR));
 }
-
 
 // ENCODEUR GAUCHE
 void encoderLeft() {
   ++encL;
 }
 
-
 // TIMER 2 : INTERRUPTION TOUTES LES 1 MS
-
 volatile uint8_t timerTicks = 0;
 void setupBalanceTimer() {
   TCCR2A = 0;
@@ -338,7 +298,6 @@ ISR(TIMER2_OVF_vect) {
   }
 }
 
-
 // ENCODEUR DROIT
 ISR(PCINT2_vect) {
   static uint8_t previous = 0;
@@ -349,7 +308,6 @@ ISR(PCINT2_vect) {
   }
 }
 
-
 // INITIALISATION
 void setup() {
   pinMode(AIN1, OUTPUT);
@@ -359,19 +317,13 @@ void setup() {
   pinMode(STBY_PIN, OUTPUT);
   pinMode(S2_BUTTON_PIN, INPUT_PULLUP);
 
-
-  // DEMARRAGE EN MODE COUCHE
   motion_mode = STOP;
   startupLock = true;
   carStop();
 
-
-  // INITIALISATION DU MPU6050
   Wire.begin();
   mpuInit();
 
-
-  // INITIALISATION DES ENCODEURS
   attachInterrupt(
     digitalPinToInterrupt(ENCODER_LEFT_A_PIN),
     encoderLeft,
@@ -380,16 +332,11 @@ void setup() {
   PCICR |= _BV(PCIE2);
   PCMSK2 |= _BV(PCINT20);
 
-
-  // DEMARRAGE DU TIMER
   setupBalanceTimer();
 }
 
-
 // BOUCLE PRINCIPALE
 void loop() {
-
-
   // DETECTION DU BOUTON S2 AVEC ANTI-REBOND
   static bool lastReading = HIGH;
   static bool stableState = HIGH;
@@ -402,7 +349,6 @@ void loop() {
   if (millis() - debounceTime >= 30 &&
       reading != stableState) {
     stableState = reading;
-
 
     // APPUI SUR S2 LORSQUE LE ROBOT EST EN STOP
     if (stableState == LOW && motion_mode == STOP) {
@@ -422,9 +368,7 @@ void loop() {
     }
   }
 
-
   // FIN DE L'ATTENTE DE 1,5 SECONDE
-  // DEMARRAGE DU PREMIER BALANCEMENT
   if (motion_mode == RECOVER_WAIT &&
       millis() - recoveryStartTime >= recoveryWaitMs) {
     recoveryStartTime = millis();
@@ -435,12 +379,8 @@ void loop() {
     motion_mode = RECOVER;
   }
 
-
   // BALANCIER AUTOMATIQUE SANS LIMITE DE TENTATIVES
   if (motion_mode == RECOVER) {
-
-
-    // INVERSION DU SENS TOUTES LES 300 MS
     if (millis() - recoveryPhaseTime >= recoveryPhaseMs) {
       recoveryPhaseTime = millis();
       recoveryDirection = -recoveryDirection;
