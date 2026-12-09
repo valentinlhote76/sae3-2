@@ -84,7 +84,7 @@ public:
   void update(int16_t ayVal, int16_t azVal,
               int16_t gxVal, int16_t gzVal) {
     const float dt = 0.005f;
-    const float alpha = 0.98f;
+    const float alpha = 0.99f;
     float accelAngle = atan2((float)ayVal, (float)azVal) * 57.2958f;
     gyroX = (gxVal - 128.1f) / 131.0f;
     gyroZ = -gzVal / 131.0f;
