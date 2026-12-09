@@ -1,0 +1,6 @@
+Voici les liens auxquelles nous avons eu besoin durant le processus de SAE:
+
+https://github.com/elegooofficial/ELEGOO-TumbllerV1.1-Self-Balancing-Car-Tutorial
+https://www.elegoo.com/blogs/arduino-projects/elegoo-tumbller-self-balancing-robot-car-tutorial
+https://fr.mathworks.com/discovery/kalman-filter.html
+https://fr.mathworks.com/help/nav/ref/complementaryfilter-system-object.html
